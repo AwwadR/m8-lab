@@ -21,6 +21,28 @@ import weaviate
 CLASS_NAME = "Post"
 
 
+def _extract_doc_ids(response: dict) -> list[str]:
+    """Return doc_id values in the order Weaviate returned them."""
+    rows = response.get("data", {}).get("Get", {}).get(CLASS_NAME, [])
+    return [row["doc_id"] for row in rows if "doc_id" in row]
+
+
+def _empty_metrics() -> dict[str, float]:
+    return {"recall@5": 0.0, "recall@10": 0.0, "mrr": 0.0}
+
+
+def _mean_metrics(rows: list[dict]) -> dict[str, float]:
+    if not rows:
+        return _empty_metrics()
+
+    total = len(rows)
+    return {
+        "recall@5": sum(row["hit@5"] for row in rows) / total,
+        "recall@10": sum(row["hit@10"] for row in rows) / total,
+        "mrr": sum(row["mrr"] for row in rows) / total,
+    }
+
+
 def create_schema(client: weaviate.Client) -> None:
     """Create the Post class in Weaviate.
 
@@ -43,10 +65,59 @@ def create_schema(client: weaviate.Client) -> None:
     exists as the unified dense-embedding source and a backward-compat
     "full doc" view but does not participate in BM25.
     """
-    # TODO: if the class exists, delete it
-    # TODO: build the class definition dict with the 6 properties above
-    # TODO: client.schema.create_class(class_def)
-    raise NotImplementedError("create_schema is not yet implemented")
+    if client.schema.exists(CLASS_NAME):
+        client.schema.delete_class(CLASS_NAME)
+
+    class_def = {
+        "class": CLASS_NAME,
+        "vectorizer": "none",
+        "vectorIndexConfig": {"distance": "cosine"},
+        "properties": [
+            {
+                "name": "doc_id",
+                "dataType": ["text"],
+                "indexSearchable": False,
+                "indexFilterable": True,
+                "tokenization": "field",
+            },
+            {
+                "name": "subset",
+                "dataType": ["text"],
+                "indexSearchable": False,
+                "indexFilterable": True,
+                "tokenization": "field",
+            },
+            {
+                "name": "title",
+                "dataType": ["text"],
+                "indexSearchable": True,
+                "indexFilterable": False,
+                "tokenization": "word",
+            },
+            {
+                "name": "question_text",
+                "dataType": ["text"],
+                "indexSearchable": True,
+                "indexFilterable": False,
+                "tokenization": "word",
+            },
+            {
+                "name": "answer_text",
+                "dataType": ["text"],
+                "indexSearchable": True,
+                "indexFilterable": False,
+                "tokenization": "word",
+            },
+            {
+                "name": "text",
+                "dataType": ["text"],
+                "indexSearchable": False,
+                "indexFilterable": False,
+                "tokenization": "word",
+            },
+        ],
+    }
+    client.schema.create_class(class_def)
 
 
 def index_corpus(client: weaviate.Client, corpus_path: str, embedder) -> int:
@@ -63,11 +134,33 @@ def index_corpus(client: weaviate.Client, corpus_path: str, embedder) -> int:
     Returns the count of ingested objects (verify via Aggregate query, or
     simply track count as you ingest).
     """
-    # TODO: load the corpus from corpus_path (JSONL)
-    # TODO: batch-embed the texts (model.encode(texts, batch_size=64) for speed)
-    # TODO: ingest each row with vector + all 6 properties
-    # TODO: flush the batch and return the count
-    raise NotImplementedError("index_corpus is not yet implemented")
+    rows = []
+    with open(corpus_path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                rows.append(json.loads(line))
+
+    if not rows:
+        return 0
+
+    texts = [row["text"] for row in rows]
+    vectors = embedder.encode(texts, batch_size=64)
+
+    client.batch.configure(batch_size=100)
+    with client.batch as batch:
+        for row, vector in zip(rows, vectors):
+            properties = {
+                "doc_id": row["id"],
+                "subset": row["subset"],
+                "title": row["title"],
+                "question_text": row["question_text"],
+                "answer_text": row["answer_text"],
+                "text": row["text"],
+            }
+            batch.add_data_object(properties, CLASS_NAME, vector=vector.tolist())
+
+    aggregate = client.query.aggregate(CLASS_NAME).with_meta_count().do()
+    return int(aggregate["data"]["Aggregate"][CLASS_NAME][0]["meta"]["count"])
 
 
 def bm25_search(client: weaviate.Client, query: str, k: int) -> list[str]:
@@ -76,8 +169,13 @@ def bm25_search(client: weaviate.Client, query: str, k: int) -> list[str]:
     Use:
         client.query.get("Post", ["doc_id"]).with_bm25(query=query).with_limit(k).do()
     """
-    # TODO: run the BM25 query; extract doc_id values from response
-    raise NotImplementedError("bm25_search is not yet implemented")
+    response = (
+        client.query.get(CLASS_NAME, ["doc_id"])
+        .with_bm25(query=query)
+        .with_limit(k)
+        .do()
+    )
+    return _extract_doc_ids(response)
 
 
 def dense_search(client: weaviate.Client, query: str, k: int, embedder) -> list[str]:
@@ -86,9 +184,14 @@ def dense_search(client: weaviate.Client, query: str, k: int, embedder) -> list[
     Use:
         client.query.get("Post", ["doc_id"]).with_near_vector({"vector": qv}).with_limit(k).do()
     """
-    # TODO: embed the query (qv = embedder.encode(query).tolist())
-    # TODO: run the near_vector query; extract doc_id values
-    raise NotImplementedError("dense_search is not yet implemented")
+    qv = embedder.encode(query).tolist()
+    response = (
+        client.query.get(CLASS_NAME, ["doc_id"])
+        .with_near_vector({"vector": qv})
+        .with_limit(k)
+        .do()
+    )
+    return _extract_doc_ids(response)
 
 
 def hybrid_search(client: weaviate.Client, query: str, k: int, embedder, alpha: float = 0.5) -> list[str]:
@@ -97,8 +200,14 @@ def hybrid_search(client: weaviate.Client, query: str, k: int, embedder, alpha: 
     Use:
         client.query.get("Post", ["doc_id"]).with_hybrid(query=query, vector=qv, alpha=alpha).with_limit(k).do()
     """
-    # TODO: embed the query, run hybrid, extract doc_id values
-    raise NotImplementedError("hybrid_search is not yet implemented")
+    qv = embedder.encode(query).tolist()
+    response = (
+        client.query.get(CLASS_NAME, ["doc_id"])
+        .with_hybrid(query=query, vector=qv, alpha=alpha)
+        .with_limit(k)
+        .do()
+    )
+    return _extract_doc_ids(response)
 
 
 def evaluate_retriever(eval_path: str, search_fn: Callable, k_values=(5, 10)) -> dict:
@@ -120,7 +229,34 @@ def evaluate_retriever(eval_path: str, search_fn: Callable, k_values=(5, 10)) ->
           }
         }
     """
-    # TODO: load eval_path (JSONL); iterate rows
-    # TODO: for each row, call search_fn(query, k=max(k_values)); compute hit@5/hit@10/MRR
-    # TODO: aggregate across all rows; also split by query_type into by_type
-    raise NotImplementedError("evaluate_retriever is not yet implemented")
+    max_k = max(k_values)
+    scored_rows = []
+    by_type_rows = {"factoid": [], "paraphrastic": []}
+
+    with open(eval_path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+
+            row = json.loads(line)
+            returned_ids = search_fn(row["query"], k=max_k)
+            gold_doc_id = row["gold_doc_id"]
+
+            mrr = 0.0
+            if gold_doc_id in returned_ids[:max_k]:
+                mrr = 1.0 / (returned_ids.index(gold_doc_id) + 1)
+
+            scored = {
+                "hit@5": int(gold_doc_id in returned_ids[:5]),
+                "hit@10": int(gold_doc_id in returned_ids[:10]),
+                "mrr": mrr,
+            }
+            scored_rows.append(scored)
+            by_type_rows.setdefault(row["query_type"], []).append(scored)
+
+    metrics = _mean_metrics(scored_rows)
+    metrics["by_type"] = {
+        "factoid": _mean_metrics(by_type_rows.get("factoid", [])),
+        "paraphrastic": _mean_metrics(by_type_rows.get("paraphrastic", [])),
+    }
+    return metrics
